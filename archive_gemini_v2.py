@@ -237,7 +237,7 @@ def expand_all_chat_elements(page) -> int:
 
 
 def extract_conversation_markdown(page) -> str:
-    """Extracts structured turns from the DOM and parses cleanly into Markdown."""
+    """Extracts structured turns from the DOM, parses text, and preserves generated image metadata."""
     js_extract_script = """
     () => {
         const turns = [];
@@ -248,15 +248,9 @@ def extract_conversation_markdown(page) -> str:
             const isModel = el.tagName.toLowerCase() === 'model-response' || el.classList.contains('model-response') || el.querySelector('model-response');
             
             if (isUser) {
-                turns.push({
-                    role: 'User',
-                    html: el.innerHTML
-                });
+                turns.push({ role: 'User', html: el.innerHTML });
             } else if (isModel) {
-                turns.push({
-                    role: 'Model',
-                    html: el.innerHTML
-                });
+                turns.push({ role: 'Model', html: el.innerHTML });
             }
         });
 
@@ -275,7 +269,34 @@ def extract_conversation_markdown(page) -> str:
         role = turn.get("role", "Content")
         soup = BeautifulSoup(turn.get("html", ""), "html.parser")
 
-        # Decompose extraneous interactive controls
+        # Preserve generated images and extract metadata before decomposing UI elements
+        for img in soup.find_all("img"):
+            alt_text = img.get("alt", "").strip()
+            src_url = img.get("src", "").strip()
+            title_text = img.get("title", "").strip()
+            img_id = (
+                img.get("data-image-id")
+                or img.get("data-id")
+                or alt_text
+                or "Generated Image"
+            )
+
+            # Ignore UI icons, avatars, and decoration SVGs
+            if (
+                "googleusercontent" in src_url
+                or "blob:" in src_url
+                or "data:image" in src_url
+            ):
+                label = (
+                    title_text
+                    if title_text
+                    else (alt_text if alt_text else f"Image ID: {img_id}")
+                )
+                placeholder = soup.new_tag("p")
+                placeholder.string = f"🖼️ **[Generated Image: {label}]**"
+                img.replace_with(placeholder)
+
+        # Decompose non-content interactive controls
         for tag in soup(["script", "style", "mat-icon", "button", "nav"]):
             tag.decompose()
 
