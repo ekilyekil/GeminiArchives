@@ -23,27 +23,78 @@ CDP_PORT = int(os.getenv("CDP_PORT", "9222"))
 INPUT_DIR.mkdir(parents=True, exist_ok=True)
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
-def hydrate_full_conversation_dom(page, max_cycles: int = 30) -> None:
-    """Scrolls upward continuously until message node count stabilises."""
+
+def sanitize_filename(name: str) -> str:
+    """Sanitises conversation titles for safe cross-platform file naming."""
+    cleaned = re.sub(r'[\\/*?:"<>|]', "", name).strip()
+    cleaned = re.sub(r"\s+", "_", cleaned)
+    return cleaned[:80] if cleaned else "untitled_session"
+
+
+def get_browser_session(playwright_instance):
+    """Attaches to the active Chrome debugging instance and targets the Gemini tab."""
+    try:
+        browser = playwright_instance.chromium.connect_over_cdp(
+            f"http://localhost:{CDP_PORT}"
+        )
+        context = browser.contexts[0]
+        page = None
+        for p in context.pages:
+            if "gemini.google.com" in p.url:
+                page = p
+                break
+        if not page:
+            page = context.pages[0] if context.pages else context.new_page()
+        return browser, page
+    except Exception as exc:
+        console.log(
+            f"[bold red]Defensive Exit: Unable to connect on port {CDP_PORT}: {exc}[/bold red]"
+        )
+        console.log(
+            "[yellow]Ensure Chrome is running with: chrome.exe --remote-debugging-port=9222[/yellow]"
+        )
+        sys.exit(1)
+
+
+def discover_sidebar_conversations(page, max_scroll_attempts: int = 35):
+    """Discovers all available chat sessions by scrolling the sidebar container."""
     console.log(
-        "[cyan]Executing upward pre-scroll for complete turn hydration...[/cyan]"
+        "[cyan]Scanning and scrolling sidebar to discover conversation sessions...[/cyan]"
     )
+
+    # Ensure sidebar drawer is open
+    menu_button = page.locator(
+        "button[aria-label*='Main menu'], button[aria-label*='side nav']"
+    ).first
+    if menu_button.is_visible():
+        try:
+            menu_button.click(timeout=800)
+            page.wait_for_timeout(400)
+        except Exception:
+            pass
+
     last_count = 0
     stable_cycles = 0
-
-    for _ in range(max_cycles):
-        current_count = page.locator("user-query, model-response").count()
+    for _ in range(max_scroll_attempts):
         page.evaluate(
             """() => {
-            const scroller = document.querySelector('infinite-scroller') || document.querySelector('main') || window;
-            if (scroller === window) {
-                window.scrollTo(0, 0);
-            } else {
-                scroller.scrollTop = 0;
+            const containers = [
+                document.querySelector('side-navigation-v2'),
+                document.querySelector('nav'),
+                document.querySelector('.side-nav-container'),
+                document.querySelector('div[class*="side-nav"]'),
+                document.querySelector('div[class*="history"]')
+            ];
+            for (const el of containers) {
+                if (el && el.scrollHeight > el.clientHeight) {
+                    el.scrollTop = el.scrollHeight;
+                }
             }
         }"""
         )
-        page.wait_for_timeout(600)  # Settle time for lazy-loaded turns
+        page.wait_for_timeout(700)
+        links = page.locator("a[href*='/app/']")
+        current_count = links.count()
 
         if current_count == last_count and current_count > 0:
             stable_cycles += 1
@@ -53,26 +104,293 @@ def hydrate_full_conversation_dom(page, max_cycles: int = 30) -> None:
             stable_cycles = 0
             last_count = current_count
 
+    manifest = []
+    seen_ids = set()
+    links = page.locator("a[href*='/app/']")
+
+    for i in range(links.count()):
+        link = links.nth(i)
+        href = link.get_attribute("href") or ""
+        session_id = href.split("/")[-1].strip()
+
+        if session_id and session_id != "app" and session_id not in seen_ids:
+            seen_ids.add(session_id)
+            title = link.inner_text().strip().split("\n")[0]
+            manifest.append((session_id, title if title else "Untitled Session"))
+
     console.log(
-        f"[green]DOM fully hydrated with {last_count} active turn nodes.[/green]"
+        f"[green]Discovered {len(manifest)} unique conversations in the sidebar manifest.[/green]"
+    )
+    return manifest
+
+
+def hydrate_full_conversation_dom(page, max_cycles: int = 40) -> None:
+    """Executes multi-strategy upward scrolling to force lazy-loading of all historical turns."""
+    console.log(
+        "[cyan]Executing robust upward pre-scroll for complete turn hydration...[/cyan]"
+    )
+    last_count = 0
+    stable_cycles = 0
+
+    # Ensure focus inside the conversation container for keyboard dispatch
+    try:
+        page.locator("user-query, model-response, main").first.click(timeout=1000)
+    except Exception:
+        pass
+
+    for cycle in range(max_cycles):
+        current_count = page.locator("user-query, model-response").count()
+
+        # Strategy 1: Programmatic JavaScript Scroll on all possible scroll containers
+        page.evaluate(
+            """() => {
+            const scrollables = [
+                document.querySelector('infinite-scroller'),
+                document.querySelector('main'),
+                document.querySelector('.conversation-container'),
+                document.querySelector('div[class*="chat-history"]'),
+                document.scrollingElement,
+                document.documentElement,
+                document.body
+            ];
+            scrollables.forEach(el => {
+                if (el) {
+                    el.scrollTop = 0;
+                    el.dispatchEvent(new WheelEvent('wheel', { deltaY: -600, bubbles: true }));
+                }
+            });
+            window.scrollTo(0, 0);
+        }"""
+        )
+
+        # Strategy 2: Native Keyboard PageUp dispatch
+        page.keyboard.press("PageUp")
+        page.wait_for_timeout(800)  # Settle time for network pagination response
+
+        if current_count == last_count and current_count > 0:
+            stable_cycles += 1
+            if stable_cycles >= 4:
+                break
+        else:
+            stable_cycles = 0
+            last_count = current_count
+
+    console.log(
+        f"[green]DOM turn hydration complete. Total turns detected: {last_count}[/green]"
     )
 
-def get_browser_session(playwright_instance):
-    """Enforces single-tab workflow and attaches cleanly via CDP."""
-    try:
-        browser = playwright_instance.chromium.connect_over_cdp(
-            f"http://localhost:{CDP_PORT}"
-        )
-        context = browser.contexts[0]
-        page = context.pages[0] if context.pages else context.new_page()
-        return browser, page
-    except Exception as exc:
-        console.log(
-            f"[bold red]Defensive Exit: Unable to connect to Chrome on port {CDP_PORT}: {exc}[/bold red]"
-        )
-        console.log(
-            "[yellow]Ensure Chrome is running with: chrome.exe --remote-debugging-port=9222[/yellow]"
-        )
-        sys.exit(1)
 
+def expand_all_chat_elements(page) -> int:
+    """Expands truncated user prompts and collapsible model reasoning blocks."""
+    js_expansion_script = """
+    () => {
+        let count = 0;
+        
+        // 1. Expand truncated user prompts
+        const promptExpanders = document.querySelectorAll(`
+            user-query button,
+            .user-query-container button,
+            expandable-text button,
+            button[aria-label*='Expand'],
+            button[aria-label*='Show more'],
+            button[aria-label*='Read more'],
+            button:has(mat-icon:has-text('expand_more')),
+            button:has(mat-icon:has-text('keyboard_arrow_down'))
+        `);
+        
+        promptExpanders.forEach(el => {
+            try {
+                if (el.offsetParent !== null) {
+                    el.click();
+                    count++;
+                }
+            } catch(e) {}
+        });
+
+        // 2. Expand model reasoning containers and thought blocks
+        const modelExpanders = document.querySelectorAll(`
+            model-response button[aria-expanded='false'],
+            model-response mat-expansion-panel-header[aria-expanded='false'],
+            div.thought-container button,
+            div[class*='thought'] button,
+            [data-test-id*='thought-process-toggle'][aria-expanded='false']
+        `);
+
+        modelExpanders.forEach(el => {
+            try {
+                if (el.offsetParent !== null) {
+                    el.click();
+                    count++;
+                }
+            } catch(e) {}
+        });
+
+        return count;
+    }
+    """
+    try:
+        expanded_count = page.evaluate(js_expansion_script)
+        page.wait_for_timeout(600)
+        return expanded_count
+    except Exception:
+        return 0
+
+
+def extract_conversation_markdown(page) -> str:
+    """Extracts structured turns from the DOM and parses cleanly into Markdown."""
+    js_extract_script = """
+    () => {
+        const turns = [];
+        const elements = document.querySelectorAll('user-query, model-response, div.conversation-container > div');
+        
+        elements.forEach(el => {
+            const isUser = el.tagName.toLowerCase() === 'user-query' || el.classList.contains('user-query') || el.querySelector('user-query');
+            const isModel = el.tagName.toLowerCase() === 'model-response' || el.classList.contains('model-response') || el.querySelector('model-response');
             
+            if (isUser) {
+                turns.push({
+                    role: 'User',
+                    html: el.innerHTML
+                });
+            } else if (isModel) {
+                turns.push({
+                    role: 'Model',
+                    html: el.innerHTML
+                });
+            }
+        });
+
+        if (turns.length === 0) {
+            const main = document.querySelector('infinite-scroller') || document.querySelector('main') || document.body;
+            return [{ role: 'Raw', html: main.innerHTML }];
+        }
+
+        return turns;
+    }
+    """
+    turns_data = page.evaluate(js_extract_script)
+    markdown_output = []
+
+    for turn in turns_data:
+        role = turn.get("role", "Content")
+        soup = BeautifulSoup(turn.get("html", ""), "html.parser")
+
+        # Decompose extraneous interactive controls
+        for tag in soup(["script", "style", "mat-icon", "button", "nav"]):
+            tag.decompose()
+
+        turn_md = md(
+            str(soup),
+            heading_style="ATX",
+            bullets="-",
+            code_language="python",
+        ).strip()
+
+        if turn_md:
+            if role == "User":
+                markdown_output.append(f"### User\n\n{turn_md}\n")
+            elif role == "Model":
+                markdown_output.append(f"### Gemini\n\n{turn_md}\n")
+            else:
+                markdown_output.append(f"{turn_md}\n")
+
+    return "\n---\n\n".join(markdown_output)
+
+
+def run_pipeline() -> None:
+    """Main batch orchestration pipeline."""
+    with sync_playwright() as p:
+        console.log(
+            f"[cyan]Attaching to live Chrome session via CDP port {CDP_PORT}...[/cyan]"
+        )
+        _, page = get_browser_session(p)
+
+        if "gemini.google.com" not in page.url:
+            console.log(
+                "[cyan]Navigating active tab to Gemini interface...[/cyan]"
+            )
+            page.goto(
+                "https://gemini.google.com/app",
+                wait_until="domcontentloaded",
+                timeout=60000,
+            )
+            page.wait_for_timeout(2000)
+
+        # Discover all conversation threads
+        manifest = discover_sidebar_conversations(page)
+        if not manifest:
+            console.log(
+                "[bold yellow]No conversation links found in the sidebar.[/bold yellow]"
+            )
+            return
+
+        total_sessions = len(manifest)
+        console.log(
+            f"[bold green]Starting batch extraction for {total_sessions} conversations...[/bold green]\n"
+        )
+
+        for index, (session_id, title) in enumerate(manifest, start=1):
+            safe_title = sanitize_filename(title)
+            output_filename = f"{index:04d}_{safe_title}_{session_id[:8]}.md"
+            output_path = OUTPUT_DIR / output_filename
+
+            # Checkpointing / Resume Guard
+            if output_path.exists():
+                console.log(
+                    f"[yellow][{index}/{total_sessions}] Skipping existing archive:[/yellow] {output_filename}"
+                )
+                continue
+
+            console.log(
+                f"[cyan][{index}/{total_sessions}] Processing:[/cyan] '{title}' ({session_id})"
+            )
+
+            # Trigger client-side SPA navigation
+            try:
+                page.evaluate(
+                    f"""() => {{
+                    const target = document.querySelector("a[href*='{session_id}']");
+                    if (target) target.click();
+                }}"""
+                )
+            except Exception as exc:
+                console.log(f"[red]Error triggering navigation: {exc}[/red]")
+                continue
+
+            page.wait_for_timeout(1500)
+
+            # Hydrate turns via robust multi-strategy upward scroll
+            hydrate_full_conversation_dom(page)
+            expanded_elements = expand_all_chat_elements(page)
+            if expanded_elements > 0:
+                console.log(
+                    f"[dim]Expanded {expanded_elements} collapsible element(s).[/dim]"
+                )
+
+            # Extract turns and write Markdown
+            conversation_markdown = extract_conversation_markdown(page)
+            document = (
+                f"# {title}\n\n"
+                f"- **Session ID:** `{session_id}`\n"
+                f"- **Archive Date:** {time.strftime('%Y-%m-%d %H:%M:%S')}\n"
+                f"- **Mode:** Automated Scoped Turn Extraction\n\n"
+                f"---\n\n"
+                f"{conversation_markdown}\n"
+            )
+
+            output_path.write_text(document, encoding="utf-8")
+            console.log(
+                f"[green]Successfully saved:[/green] {output_filename}"
+            )
+
+            # Single-tab RAM cooldown interval
+            page.wait_for_timeout(1200)
+
+        console.log(
+            "\n[bold green]Archival run complete. All historical turns saved to output directory.[/bold green]"
+        )
+
+
+if __name__ == "__main__":
+    run_pipeline()
+    
