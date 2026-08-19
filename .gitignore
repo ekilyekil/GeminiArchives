@@ -1,0 +1,33 @@
+﻿# Python Environment
+.venv/
+__pycache__/
+*.py[cod]
+*.class
+
+# Security & Secrets
+.env
+*.env
+secrets.json
+
+# Local Runtime Data & Chrome Profiles
+.chrome_profile/
+input/
+output/
+*_files/
+
+# Testing & Tools
+.pytest_cache/
+.mypy_cache/
+.coverage
+
+# Editor & OS Metadata
+.vscode/
+!.vscode/settings.json
+!.vscode/tasks.json
+!.vscode/launch.json
+!.vscode/extensions.json
+*.code-workspace
+.DS_Store
+Thumbs.db
+desktop.ini
+.BIN/

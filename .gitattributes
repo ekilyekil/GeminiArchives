@@ -1,0 +1,3 @@
+﻿# Prevent generated Markdown archives from skewing language statistics
+output/** linguist-documentation
+*.md linguist-documentation
