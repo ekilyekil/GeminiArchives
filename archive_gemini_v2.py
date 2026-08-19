@@ -237,7 +237,7 @@ def expand_all_chat_elements(page) -> int:
 
 
 def extract_conversation_markdown(page) -> str:
-    """Extracts structured turns from the DOM, parses text, and preserves generated image metadata."""
+    """Extracts structured turns, labels thinking blocks as blockquotes, and formats Markdown."""
     js_extract_script = """
     () => {
         const turns = [];
@@ -269,7 +269,24 @@ def extract_conversation_markdown(page) -> str:
         role = turn.get("role", "Content")
         soup = BeautifulSoup(turn.get("html", ""), "html.parser")
 
-        # Preserve generated images and extract metadata before decomposing UI elements
+        # 1. Intercept and format Model Thoughts into Blockquotes
+        thought_blocks = soup.select(
+            "div.thought-container, mat-expansion-panel, [data-test-id*='thought'], div[class*='thought']"
+        )
+        for tb in thought_blocks:
+            thought_text = tb.get_text(separator="\n", strip=True)
+            if thought_text:
+                bq = soup.new_tag("blockquote")
+                bq_title = soup.new_tag("strong")
+                bq_title.string = "Thinking Process:"
+                bq.append(bq_title)
+                bq.append(soup.new_tag("br"))
+                p_tag = soup.new_tag("p")
+                p_tag.string = thought_text
+                bq.append(p_tag)
+                tb.replace_with(bq)
+
+        # 2. Intercept and preserve Generated Images
         for img in soup.find_all("img"):
             alt_text = img.get("alt", "").strip()
             src_url = img.get("src", "").strip()
@@ -281,7 +298,6 @@ def extract_conversation_markdown(page) -> str:
                 or "Generated Image"
             )
 
-            # Ignore UI icons, avatars, and decoration SVGs
             if (
                 "googleusercontent" in src_url
                 or "blob:" in src_url
@@ -296,8 +312,13 @@ def extract_conversation_markdown(page) -> str:
                 placeholder.string = f"🖼️ **[Generated Image: {label}]**"
                 img.replace_with(placeholder)
 
-        # Decompose non-content interactive controls
-        for tag in soup(["script", "style", "mat-icon", "button", "nav"]):
+        # 3. Surgical Decomposition of non-content UI buttons
+        for action_btn in soup.select(
+            "button[aria-label*='Copy'], button[aria-label*='Good response'], button[aria-label*='Bad response'], button[aria-label*='Share'], button[aria-label*='Modify']"
+        ):
+            action_btn.decompose()
+
+        for tag in soup(["script", "style", "mat-icon", "nav"]):
             tag.decompose()
 
         turn_md = md(
