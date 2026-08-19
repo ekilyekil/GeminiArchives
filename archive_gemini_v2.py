@@ -32,7 +32,7 @@ def sanitize_filename(name: str) -> str:
 
 
 def get_browser_session(playwright_instance):
-    """Attaches to the active Chrome debugging instance and targets the Gemini tab."""
+    """Attaches to the active Chrome debugging instance and finds the Gemini tab."""
     try:
         browser = playwright_instance.chromium.connect_over_cdp(
             f"http://localhost:{CDP_PORT}"
@@ -62,7 +62,6 @@ def discover_sidebar_conversations(page, max_scroll_attempts: int = 35):
         "[cyan]Scanning and scrolling sidebar to discover conversation sessions...[/cyan]"
     )
 
-    # Ensure sidebar drawer is open
     menu_button = page.locator(
         "button[aria-label*='Main menu'], button[aria-label*='side nav']"
     ).first
@@ -124,6 +123,75 @@ def discover_sidebar_conversations(page, max_scroll_attempts: int = 35):
     return manifest
 
 
+# =====================================================================
+# INSERTION POINT: Deep Research & Side Panel Navigation Guards
+# =====================================================================
+
+
+def dismiss_side_panels_and_modals(page) -> None:
+    """Closes any open split-view panes, report drawers, or overlay modals."""
+    js_dismiss_script = """
+    () => {
+        const closeButtons = document.querySelectorAll(`
+            button[aria-label*='Close'],
+            button[aria-label*='close'],
+            button:has(mat-icon:has-text('close')),
+            button:has(mat-icon:has-text('arrow_back')),
+            [data-test-id*='close-panel']
+        `);
+        closeButtons.forEach(btn => {
+            if (!btn.closest('side-navigation-v2') && !btn.closest('nav') && btn.offsetParent !== null) {
+                try { btn.click(); } catch(e) {}
+            }
+        });
+    }
+    """
+    try:
+        page.evaluate(js_dismiss_script)
+        page.wait_for_timeout(400)
+    except Exception:
+        pass
+
+
+def navigate_to_session_safely(page, session_id: str) -> bool:
+    """Safely navigates to a session, dismissing split-views and falling back to direct URL transitions if clicks fail."""
+    dismiss_side_panels_and_modals(page)
+
+    # Strategy 1: In-DOM Sidebar Anchor Click
+    try:
+        clicked = page.evaluate(
+            f"""() => {{
+            const target = document.querySelector("a[href*='{session_id}']");
+            if (target) {{
+                target.click();
+                return true;
+            }}
+            return false;
+        }}"""
+        )
+        if clicked:
+            page.wait_for_timeout(1500)
+    except Exception:
+        pass
+
+    # Strategy 2: URL Verification and Fallback Navigation
+    if session_id not in page.url:
+        console.log(
+            f"[yellow]SPA click intercepted. Forcing direct route transition to {session_id}...[/yellow]"
+        )
+        page.goto(
+            f"https://gemini.google.com/app/{session_id}",
+            wait_until="domcontentloaded",
+            timeout=30000,
+        )
+        page.wait_for_timeout(2000)
+
+    return session_id in page.url
+
+
+# =====================================================================
+
+
 def hydrate_full_conversation_dom(page, max_cycles: int = 40) -> None:
     """Executes multi-strategy upward scrolling to force lazy-loading of all historical turns."""
     console.log(
@@ -132,16 +200,16 @@ def hydrate_full_conversation_dom(page, max_cycles: int = 40) -> None:
     last_count = 0
     stable_cycles = 0
 
-    # Ensure focus inside the conversation container for keyboard dispatch
     try:
-        page.locator("user-query, model-response, main").first.click(timeout=1000)
+        page.locator("user-query, model-response, main").first.click(
+            timeout=1000
+        )
     except Exception:
         pass
 
-    for cycle in range(max_cycles):
+    for _ in range(max_cycles):
         current_count = page.locator("user-query, model-response").count()
 
-        # Strategy 1: Programmatic JavaScript Scroll on all possible scroll containers
         page.evaluate(
             """() => {
             const scrollables = [
@@ -163,9 +231,8 @@ def hydrate_full_conversation_dom(page, max_cycles: int = 40) -> None:
         }"""
         )
 
-        # Strategy 2: Native Keyboard PageUp dispatch
         page.keyboard.press("PageUp")
-        page.wait_for_timeout(800)  # Settle time for network pagination response
+        page.wait_for_timeout(800)
 
         if current_count == last_count and current_count > 0:
             stable_cycles += 1
@@ -237,7 +304,7 @@ def expand_all_chat_elements(page) -> int:
 
 
 def extract_conversation_markdown(page) -> str:
-    """Extracts structured turns, labels thinking blocks as blockquotes, and formats Markdown."""
+    """Extracts structured turns from the DOM, labels thinking processes, and parses cleanly into Markdown."""
     js_extract_script = """
     () => {
         const turns = [];
@@ -269,7 +336,7 @@ def extract_conversation_markdown(page) -> str:
         role = turn.get("role", "Content")
         soup = BeautifulSoup(turn.get("html", ""), "html.parser")
 
-        # 1. Intercept and format Model Thoughts into Blockquotes
+        # 1. Transform thinking processes to blockquotes
         thought_blocks = soup.select(
             "div.thought-container, mat-expansion-panel, [data-test-id*='thought'], div[class*='thought']"
         )
@@ -286,7 +353,7 @@ def extract_conversation_markdown(page) -> str:
                 bq.append(p_tag)
                 tb.replace_with(bq)
 
-        # 2. Intercept and preserve Generated Images
+        # 2. Preserve generated image placeholders
         for img in soup.find_all("img"):
             alt_text = img.get("alt", "").strip()
             src_url = img.get("src", "").strip()
@@ -312,7 +379,7 @@ def extract_conversation_markdown(page) -> str:
                 placeholder.string = f"🖼️ **[Generated Image: {label}]**"
                 img.replace_with(placeholder)
 
-        # 3. Surgical Decomposition of non-content UI buttons
+        # 3. Surgical action button stripping
         for action_btn in soup.select(
             "button[aria-label*='Copy'], button[aria-label*='Good response'], button[aria-label*='Bad response'], button[aria-label*='Share'], button[aria-label*='Modify']"
         ):
@@ -358,7 +425,6 @@ def run_pipeline() -> None:
             )
             page.wait_for_timeout(2000)
 
-        # Discover all conversation threads
         manifest = discover_sidebar_conversations(page)
         if not manifest:
             console.log(
@@ -376,7 +442,6 @@ def run_pipeline() -> None:
             output_filename = f"{index:04d}_{safe_title}_{session_id[:8]}.md"
             output_path = OUTPUT_DIR / output_filename
 
-            # Checkpointing / Resume Guard
             if output_path.exists():
                 console.log(
                     f"[yellow][{index}/{total_sessions}] Skipping existing archive:[/yellow] {output_filename}"
@@ -387,21 +452,15 @@ def run_pipeline() -> None:
                 f"[cyan][{index}/{total_sessions}] Processing:[/cyan] '{title}' ({session_id})"
             )
 
-            # Trigger client-side SPA navigation
-            try:
-                page.evaluate(
-                    f"""() => {{
-                    const target = document.querySelector("a[href*='{session_id}']");
-                    if (target) target.click();
-                }}"""
+            # Defensive Navigation Call
+            nav_success = navigate_to_session_safely(page, session_id)
+            if not nav_success:
+                console.log(
+                    f"[red]Failed to verify navigation state for {session_id}. Skipping...[/red]"
                 )
-            except Exception as exc:
-                console.log(f"[red]Error triggering navigation: {exc}[/red]")
                 continue
 
-            page.wait_for_timeout(1500)
-
-            # Hydrate turns via robust multi-strategy upward scroll
+            # Hydrate turns and untwirl collapsible elements
             hydrate_full_conversation_dom(page)
             expanded_elements = expand_all_chat_elements(page)
             if expanded_elements > 0:
@@ -425,7 +484,7 @@ def run_pipeline() -> None:
                 f"[green]Successfully saved:[/green] {output_filename}"
             )
 
-            # Single-tab RAM cooldown interval
+            # Single-tab RAM cooldown
             page.wait_for_timeout(1200)
 
         console.log(
