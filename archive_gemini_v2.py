@@ -56,7 +56,7 @@ def get_browser_session(playwright_instance):
         sys.exit(1)
 
 
-def discover_sidebar_conversations(page, max_scroll_attempts: int = 35):
+def discover_sidebar_conversations(page, max_scroll_attempts: int = 45):
     """Discovers all available chat sessions by scrolling the sidebar container."""
     console.log(
         "[cyan]Scanning and scrolling sidebar to discover conversation sessions...[/cyan]"
@@ -97,7 +97,7 @@ def discover_sidebar_conversations(page, max_scroll_attempts: int = 35):
 
         if current_count == last_count and current_count > 0:
             stable_cycles += 1
-            if stable_cycles >= 3:
+            if stable_cycles >= 4:
                 break
         else:
             stable_cycles = 0
@@ -121,11 +121,6 @@ def discover_sidebar_conversations(page, max_scroll_attempts: int = 35):
         f"[green]Discovered {len(manifest)} unique conversations in the sidebar manifest.[/green]"
     )
     return manifest
-
-
-# =====================================================================
-# INSERTION POINT: Deep Research & Side Panel Navigation Guards
-# =====================================================================
 
 
 def dismiss_side_panels_and_modals(page) -> None:
@@ -157,7 +152,6 @@ def navigate_to_session_safely(page, session_id: str) -> bool:
     """Safely navigates to a session, dismissing split-views and falling back to direct URL transitions if clicks fail."""
     dismiss_side_panels_and_modals(page)
 
-    # Strategy 1: In-DOM Sidebar Anchor Click
     try:
         clicked = page.evaluate(
             f"""() => {{
@@ -174,7 +168,6 @@ def navigate_to_session_safely(page, session_id: str) -> bool:
     except Exception:
         pass
 
-    # Strategy 2: URL Verification and Fallback Navigation
     if session_id not in page.url:
         console.log(
             f"[yellow]SPA click intercepted. Forcing direct route transition to {session_id}...[/yellow]"
@@ -189,13 +182,10 @@ def navigate_to_session_safely(page, session_id: str) -> bool:
     return session_id in page.url
 
 
-# =====================================================================
-
-
-def hydrate_full_conversation_dom(page, max_cycles: int = 40) -> None:
-    """Executes multi-strategy upward scrolling to force lazy-loading of all historical turns."""
+def hydrate_full_conversation_dom(page, max_cycles: int = 150) -> None:
+    """Executes robust upward scrolling with extended debouncing to hydrate large threads to turn 0."""
     console.log(
-        "[cyan]Executing robust upward pre-scroll for complete turn hydration...[/cyan]"
+        "[cyan]Executing deep upward pre-scroll for complete turn hydration...[/cyan]"
     )
     last_count = 0
     stable_cycles = 0
@@ -207,9 +197,10 @@ def hydrate_full_conversation_dom(page, max_cycles: int = 40) -> None:
     except Exception:
         pass
 
-    for _ in range(max_cycles):
+    for cycle in range(max_cycles):
         current_count = page.locator("user-query, model-response").count()
 
+        # Multi-target scroll and aggressive synthetic wheel dispatch
         page.evaluate(
             """() => {
             const scrollables = [
@@ -224,7 +215,7 @@ def hydrate_full_conversation_dom(page, max_cycles: int = 40) -> None:
             scrollables.forEach(el => {
                 if (el) {
                     el.scrollTop = 0;
-                    el.dispatchEvent(new WheelEvent('wheel', { deltaY: -600, bubbles: true }));
+                    el.dispatchEvent(new WheelEvent('wheel', { deltaY: -1200, bubbles: true }));
                 }
             });
             window.scrollTo(0, 0);
@@ -232,12 +223,20 @@ def hydrate_full_conversation_dom(page, max_cycles: int = 40) -> None:
         )
 
         page.keyboard.press("PageUp")
-        page.wait_for_timeout(800)
+        page.wait_for_timeout(700)
 
         if current_count == last_count and current_count > 0:
             stable_cycles += 1
-            if stable_cycles >= 4:
-                break
+            # Require extended stability (8 cycles x 700ms ~= 5.6s) to outlast network chunk delays
+            if stable_cycles >= 8:
+                page.keyboard.press("Home")
+                page.wait_for_timeout(1000)
+                final_check = page.locator("user-query, model-response").count()
+                if final_check == current_count:
+                    break
+                else:
+                    stable_cycles = 0
+                    last_count = final_check
         else:
             stable_cycles = 0
             last_count = current_count
@@ -452,7 +451,6 @@ def run_pipeline() -> None:
                 f"[cyan][{index}/{total_sessions}] Processing:[/cyan] '{title}' ({session_id})"
             )
 
-            # Defensive Navigation Call
             nav_success = navigate_to_session_safely(page, session_id)
             if not nav_success:
                 console.log(
@@ -460,7 +458,7 @@ def run_pipeline() -> None:
                 )
                 continue
 
-            # Hydrate turns and untwirl collapsible elements
+            # Deep upward hydration to origin turn
             hydrate_full_conversation_dom(page)
             expanded_elements = expand_all_chat_elements(page)
             if expanded_elements > 0:
@@ -468,7 +466,6 @@ def run_pipeline() -> None:
                     f"[dim]Expanded {expanded_elements} collapsible element(s).[/dim]"
                 )
 
-            # Extract turns and write Markdown
             conversation_markdown = extract_conversation_markdown(page)
             document = (
                 f"# {title}\n\n"
@@ -484,7 +481,6 @@ def run_pipeline() -> None:
                 f"[green]Successfully saved:[/green] {output_filename}"
             )
 
-            # Single-tab RAM cooldown
             page.wait_for_timeout(1200)
 
         console.log(
