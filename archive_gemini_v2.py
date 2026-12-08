@@ -3,6 +3,7 @@ from pathlib import Path
 import re
 import sys
 import time
+from urllib.parse import urljoin
 from bs4 import BeautifulSoup
 from dotenv import load_dotenv
 from markdownify import markdownify as md
@@ -115,7 +116,10 @@ def discover_sidebar_conversations(page, max_scroll_attempts: int = 45):
         if session_id and session_id != "app" and session_id not in seen_ids:
             seen_ids.add(session_id)
             title = link.inner_text().strip().split("\n")[0]
-            manifest.append((session_id, title if title else "Untitled Session"))
+            target_url = urljoin("https://gemini.google.com", href)
+            manifest.append(
+                (session_id, title if title else "Untitled Session", target_url)
+            )
 
     console.log(
         f"[green]Discovered {len(manifest)} unique conversations in the sidebar manifest.[/green]"
@@ -156,9 +160,28 @@ def count_rendered_turns(page) -> int:
         return 0
 
 
-def navigate_to_session_safely(page, session_id: str) -> bool:
-    """Safely navigates to a session, dismissing split-views and falling back to direct URL transitions if clicks fail."""
+def navigate_to_session_safely(
+    page, session_id: str, target_url: str | None = None
+) -> bool:
+    """Safely navigates to a session, re-opening a collapsed drawer and falling back to direct URL transitions if clicks fail."""
     dismiss_side_panels_and_modals(page)
+
+    # A prior page.goto() reload can collapse the drawer and unmount the anchors,
+    # so re-open it once - but only when it is genuinely closed.
+    if page.locator(f"a[href*='{session_id}']").count() == 0:
+        menu_button = page.locator(
+            "button[aria-label*='Main menu'], button[aria-label*='side nav']"
+        ).first
+        try:
+            expanded_state = menu_button.get_attribute("aria-expanded", timeout=800)
+        except Exception:
+            expanded_state = None
+        if expanded_state == "false" or page.locator("a[href*='/app/']").count() == 0:
+            try:
+                menu_button.click(timeout=800)
+                page.wait_for_timeout(500)
+            except Exception:
+                pass
 
     try:
         clicked = page.evaluate(
@@ -179,15 +202,22 @@ def navigate_to_session_safely(page, session_id: str) -> bool:
     # A click can "succeed" while the SPA stays stuck on an empty New Chat shell, so
     # an unrendered DOM must force a full reload even when the URL already matches.
     if session_id not in page.url or count_rendered_turns(page) == 0:
+        resolved_url = target_url or f"https://gemini.google.com/app/{session_id}"
         console.log(
-            f"[yellow]SPA click intercepted or no turns rendered. Forcing direct route transition to {session_id}...[/yellow]"
+            f"[yellow]SPA click intercepted or no turns rendered. Forcing direct route transition to {resolved_url}...[/yellow]"
         )
         page.goto(
-            f"https://gemini.google.com/app/{session_id}",
+            resolved_url,
             wait_until="domcontentloaded",
             timeout=30000,
         )
-        page.wait_for_timeout(2000)
+        try:
+            page.locator("user-query, model-response").first.wait_for(
+                state="attached", timeout=12000
+            )
+            page.wait_for_timeout(800)
+        except Exception:
+            pass
 
     return session_id in page.url
 
@@ -443,7 +473,7 @@ def run_pipeline() -> None:
             f"[bold green]Starting batch extraction for {total_sessions} conversations...[/bold green]\n"
         )
 
-        for index, (session_id, title) in enumerate(manifest, start=1):
+        for index, (session_id, title, target_url) in enumerate(manifest, start=1):
             safe_title = sanitize_filename(title)
             output_filename = f"{index:04d}_{safe_title}_{session_id[:8]}.md"
             output_path = OUTPUT_DIR / output_filename
@@ -458,7 +488,7 @@ def run_pipeline() -> None:
                 f"[cyan][{index}/{total_sessions}] Processing:[/cyan] '{title}' ({session_id})"
             )
 
-            nav_success = navigate_to_session_safely(page, session_id)
+            nav_success = navigate_to_session_safely(page, session_id, target_url)
             if not nav_success:
                 console.log(
                     f"[red]Failed to verify navigation state for {session_id}. Skipping...[/red]"
