@@ -110,7 +110,7 @@ def discover_sidebar_conversations(page, max_scroll_attempts: int = 45):
     for i in range(links.count()):
         link = links.nth(i)
         href = link.get_attribute("href") or ""
-        session_id = href.split("/")[-1].strip()
+        session_id = href.split("?")[0].split("/")[-1].strip()
 
         if session_id and session_id != "app" and session_id not in seen_ids:
             seen_ids.add(session_id)
@@ -148,6 +148,14 @@ def dismiss_side_panels_and_modals(page) -> None:
         pass
 
 
+def count_rendered_turns(page) -> int:
+    """Counts the conversation turns currently rendered in the DOM."""
+    try:
+        return page.locator("user-query, model-response").count()
+    except Exception:
+        return 0
+
+
 def navigate_to_session_safely(page, session_id: str) -> bool:
     """Safely navigates to a session, dismissing split-views and falling back to direct URL transitions if clicks fail."""
     dismiss_side_panels_and_modals(page)
@@ -168,9 +176,11 @@ def navigate_to_session_safely(page, session_id: str) -> bool:
     except Exception:
         pass
 
-    if session_id not in page.url:
+    # A click can "succeed" while the SPA stays stuck on an empty New Chat shell, so
+    # an unrendered DOM must force a full reload even when the URL already matches.
+    if session_id not in page.url or count_rendered_turns(page) == 0:
         console.log(
-            f"[yellow]SPA click intercepted. Forcing direct route transition to {session_id}...[/yellow]"
+            f"[yellow]SPA click intercepted or no turns rendered. Forcing direct route transition to {session_id}...[/yellow]"
         )
         page.goto(
             f"https://gemini.google.com/app/{session_id}",
@@ -320,11 +330,8 @@ def extract_conversation_markdown(page) -> str:
             }
         });
 
-        if (turns.length === 0) {
-            const main = document.querySelector('infinite-scroller') || document.querySelector('main') || document.body;
-            return [{ role: 'Raw', html: main.innerHTML }];
-        }
-
+        // No raw-DOM fallback: an empty turn list must never be archived as a
+        // fake transcript (previously fell back to infinite-scroller/main/body).
         return turns;
     }
     """
@@ -458,6 +465,14 @@ def run_pipeline() -> None:
                 )
                 continue
 
+            # Guard: never archive an empty DOM (e.g. a stuck New Chat shell) even
+            # after the forced page.goto() reload fallback has already run.
+            if count_rendered_turns(page) == 0:
+                console.log(
+                    f"[red]No conversation turns rendered for {session_id} after reload fallback. Skipping to avoid a 0-turn archive...[/red]"
+                )
+                continue
+
             # Deep upward hydration to origin turn
             hydrate_full_conversation_dom(page)
             expanded_elements = expand_all_chat_elements(page)
@@ -467,6 +482,12 @@ def run_pipeline() -> None:
                 )
 
             conversation_markdown = extract_conversation_markdown(page)
+            if not conversation_markdown.strip():
+                console.log(
+                    f"[red]Extraction produced no Markdown for {session_id}. Skipping to avoid a 0-turn archive...[/red]"
+                )
+                continue
+
             document = (
                 f"# {title}\n\n"
                 f"- **Session ID:** `{session_id}`\n"
