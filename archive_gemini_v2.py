@@ -1,3 +1,4 @@
+import argparse
 import os
 from pathlib import Path
 import re
@@ -30,6 +31,42 @@ def sanitize_filename(name: str) -> str:
     cleaned = re.sub(r'[\\/*?:"<>|]', "", name).strip()
     cleaned = re.sub(r"\s+", "_", cleaned)
     return cleaned[:80] if cleaned else "untitled_session"
+
+
+def resolve_single_session_target(raw_target: str) -> tuple[str, str]:
+    """Normalises a CLI-supplied URL or bare session ID into (session_id, target_url)."""
+    cleaned = raw_target.strip()
+
+    if cleaned.startswith(("http://", "https://")):
+        target_url = cleaned
+        session_id = cleaned.split("?")[0].rstrip("/").split("/")[-1].strip()
+    else:
+        session_id = cleaned.split("?")[0].rstrip("/").split("/")[-1].strip()
+        target_url = f"https://gemini.google.com/app/{cleaned.lstrip('/')}"
+
+    if not session_id or session_id == "app":
+        console.log(
+            f"[bold red]Invalid session target:[/bold red] '{raw_target}'. "
+            "Expected a session ID (e.g. 10f31cd8544b4191) or a "
+            "https://gemini.google.com/app/<id> URL."
+        )
+        sys.exit(1)
+
+    return session_id, target_url
+
+
+def derive_page_title(page, session_id: str) -> str:
+    """Reads the live tab title, stripping trailing Gemini branding."""
+    try:
+        raw_title = (page.title() or "").strip()
+    except Exception:
+        raw_title = ""
+
+    for suffix in (" - Gemini", " | Gemini"):
+        if raw_title.endswith(suffix):
+            raw_title = raw_title[: -len(suffix)].strip()
+
+    return raw_title or f"Session {session_id[:8]}"
 
 
 def get_browser_session(playwright_instance):
@@ -442,8 +479,57 @@ def extract_conversation_markdown(page) -> str:
     return "\n---\n\n".join(markdown_output)
 
 
-def run_pipeline() -> None:
-    """Main batch orchestration pipeline."""
+def archive_single_session(page, raw_target: str) -> None:
+    """Archives exactly one conversation, bypassing sidebar discovery entirely."""
+    session_id, target_url = resolve_single_session_target(raw_target)
+    console.log(f"[bold cyan]Single-session mode:[/bold cyan] {session_id}")
+
+    if not navigate_to_session_safely(page, session_id, target_url):
+        console.log(
+            f"[red]Failed to verify navigation state for {session_id}. Aborting...[/red]"
+        )
+        return
+
+    if count_rendered_turns(page) == 0:
+        console.log(
+            f"[red]No conversation turns rendered for {session_id} after reload fallback. "
+            "Aborting to avoid a 0-turn archive...[/red]"
+        )
+        return
+
+    hydrate_full_conversation_dom(page)
+    expanded_elements = expand_all_chat_elements(page)
+    if expanded_elements > 0:
+        console.log(f"[dim]Expanded {expanded_elements} collapsible element(s).[/dim]")
+
+    conversation_markdown = extract_conversation_markdown(page)
+    if not conversation_markdown.strip():
+        console.log(
+            f"[red]Extraction produced no Markdown for {session_id}. "
+            "Aborting to avoid a 0-turn archive...[/red]"
+        )
+        return
+
+    title = derive_page_title(page, session_id)
+    safe_title = sanitize_filename(title)
+    output_path = OUTPUT_DIR / f"SINGLE_{safe_title}_{session_id[:8]}.md"
+
+    document = (
+        f"# {title}\n\n"
+        f"- **Session ID:** `{session_id}`\n"
+        f"- **Archive Date:** {time.strftime('%Y-%m-%d %H:%M:%S')}\n"
+        f"- **Mode:** Single-Session Targeted Extraction\n\n"
+        f"---\n\n"
+        f"{conversation_markdown}\n"
+    )
+
+    # Deliberate overwrite: re-running single mode regenerates this one archive in place.
+    output_path.write_text(document, encoding="utf-8")
+    console.log(f"[green]Successfully saved:[/green] {output_path.name}")
+
+
+def run_pipeline(target_session: str | None = None) -> None:
+    """Main batch (or single-session) orchestration pipeline."""
     with sync_playwright() as p:
         console.log(
             f"[cyan]Attaching to live Chrome session via CDP port {CDP_PORT}...[/cyan]"
@@ -460,6 +546,10 @@ def run_pipeline() -> None:
                 timeout=60000,
             )
             page.wait_for_timeout(2000)
+
+        if target_session is not None:
+            archive_single_session(page, target_session)
+            return
 
         manifest = discover_sidebar_conversations(page)
         if not manifest:
@@ -539,6 +629,30 @@ def run_pipeline() -> None:
         )
 
 
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    """Parses CLI arguments for targeted or full-sidebar archival runs."""
+    parser = argparse.ArgumentParser(
+        prog="archive_gemini_v2.py",
+        description=(
+            "Archive Gemini conversations to Markdown over the Chrome DevTools Protocol."
+        ),
+    )
+    parser.add_argument(
+        "-s",
+        "--session",
+        dest="session",
+        metavar="TARGET",
+        default=None,
+        help=(
+            "Archive a single conversation instead of the whole sidebar. Accepts a bare "
+            "session ID (10f31cd8544b4191), an ID with query string "
+            "(10f31cd8544b4191?pli=1), or a full URL "
+            "(https://gemini.google.com/app/10f31cd8544b4191?pli=1)."
+        ),
+    )
+    return parser.parse_args(argv)
+
+
 if __name__ == "__main__":
-    run_pipeline()
+    run_pipeline(target_session=parse_args().session)
     
