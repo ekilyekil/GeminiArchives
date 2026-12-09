@@ -55,6 +55,32 @@ def resolve_single_session_target(raw_target: str) -> tuple[str, str]:
     return session_id, target_url
 
 
+def resolve_session_file_path(raw_path: str) -> Path | None:
+    """Resolves a supplied session-file argument against the project input folder.
+
+    Bare filenames such as "sessions.txt" are always looked up inside INPUT_DIR so
+    the -f/--session-file flag behaves identically no matter which directory the
+    script is launched from. Explicit relative or absolute paths are honoured
+    first, with INPUT_DIR also probed as a fallback. Returns None when no
+    matching file exists.
+    """
+    candidate = Path(raw_path).expanduser()
+
+    if candidate.is_absolute():
+        search_paths = [candidate]
+    else:
+        search_paths = [INPUT_DIR / candidate, INPUT_DIR / candidate.name, candidate]
+
+    for search in search_paths:
+        try:
+            if search.is_file():
+                return search
+        except OSError:
+            continue
+
+    return None
+
+
 def collect_targeted_sessions(
     session_args: list[str] | None, session_file: str | None
 ) -> list[tuple[str, str]] | None:
@@ -71,11 +97,12 @@ def collect_targeted_sessions(
         raw_targets.extend(session_args)
 
     if session_file is not None:
-        file_path = Path(session_file).expanduser()
-        if not file_path.is_file():
+        file_path = resolve_session_file_path(session_file)
+        if file_path is None:
             console.log(
                 f"[bold red]Session file not found:[/bold red] '{session_file}'. "
-                "Expected a .txt file containing one session ID or URL per line."
+                f"Always looked up inside '{INPUT_DIR}'. Expected a .txt file "
+                "containing one session ID or URL per line."
             )
             sys.exit(1)
         try:
@@ -84,7 +111,7 @@ def collect_targeted_sessions(
         except OSError as exc:
             console.log(
                 f"[bold red]Unable to read session file:[/bold red] "
-                f"'{session_file}': {exc}"
+                f"'{file_path}': {exc}"
             )
             sys.exit(1)
         for line in file_lines:
@@ -744,8 +771,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         metavar="PATH",
         default=None,
         help=(
-            "Path to a .txt file containing one session ID or URL per line. "
-            "Blank lines and lines beginning with '#' are ignored."
+            "Name or path of a .txt file containing one session ID or URL per "
+            "line. Bare filenames (e.g. sessions.txt) are always looked up in "
+            "the project's input directory, regardless of the current working "
+            "directory. Blank lines and lines beginning with '#' are ignored."
         ),
     )
     return parser.parse_args(argv)
