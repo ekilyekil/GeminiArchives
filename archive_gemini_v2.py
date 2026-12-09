@@ -55,6 +55,65 @@ def resolve_single_session_target(raw_target: str) -> tuple[str, str]:
     return session_id, target_url
 
 
+def collect_targeted_sessions(
+    session_args: list[str] | None, session_file: str | None
+) -> list[tuple[str, str]] | None:
+    """Resolves CLI and file-supplied targets into ordered, de-duplicated pairs.
+
+    Returns None when neither targeted flag was supplied, which signals the caller
+    to fall back to full-sidebar batch discovery.
+    """
+    if session_args is None and session_file is None:
+        return None
+
+    raw_targets: list[str] = []
+    if session_args:
+        raw_targets.extend(session_args)
+
+    if session_file is not None:
+        file_path = Path(session_file).expanduser()
+        if not file_path.is_file():
+            console.log(
+                f"[bold red]Session file not found:[/bold red] '{session_file}'. "
+                "Expected a .txt file containing one session ID or URL per line."
+            )
+            sys.exit(1)
+        try:
+            # utf-8-sig transparently strips a leading Windows BOM.
+            file_lines = file_path.read_text(encoding="utf-8-sig").splitlines()
+        except OSError as exc:
+            console.log(
+                f"[bold red]Unable to read session file:[/bold red] "
+                f"'{session_file}': {exc}"
+            )
+            sys.exit(1)
+        for line in file_lines:
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            raw_targets.append(stripped)
+
+    if not raw_targets:
+        console.log("[bold red]No valid session targets supplied.[/bold red]")
+        sys.exit(1)
+
+    targets: list[tuple[str, str]] = []
+    seen_ids: set[str] = set()
+    for raw in raw_targets:
+        session_id, target_url = resolve_single_session_target(raw)
+        if session_id in seen_ids:
+            console.log(f"[yellow]Skipping duplicate target:[/yellow] {session_id}")
+            continue
+        seen_ids.add(session_id)
+        targets.append((session_id, target_url))
+
+    console.log(
+        f"[cyan]Resolved {len(targets)} unique target(s) "
+        f"from {len(raw_targets)} supplied.[/cyan]"
+    )
+    return targets
+
+
 def derive_page_title(page, session_id: str) -> str:
     """Reads the live tab title, stripping trailing Gemini branding."""
     try:
@@ -479,23 +538,20 @@ def extract_conversation_markdown(page) -> str:
     return "\n---\n\n".join(markdown_output)
 
 
-def archive_single_session(page, raw_target: str) -> None:
-    """Archives exactly one conversation, bypassing sidebar discovery entirely."""
-    session_id, target_url = resolve_single_session_target(raw_target)
-    console.log(f"[bold cyan]Single-session mode:[/bold cyan] {session_id}")
-
+def _archive_target(page, session_id: str, target_url: str) -> bool:
+    """Archives one already-resolved conversation; True when a file was written."""
     if not navigate_to_session_safely(page, session_id, target_url):
         console.log(
-            f"[red]Failed to verify navigation state for {session_id}. Aborting...[/red]"
+            f"[red]Failed to verify navigation state for {session_id}. Skipping...[/red]"
         )
-        return
+        return False
 
     if count_rendered_turns(page) == 0:
         console.log(
             f"[red]No conversation turns rendered for {session_id} after reload fallback. "
-            "Aborting to avoid a 0-turn archive...[/red]"
+            "Skipping to avoid a 0-turn archive...[/red]"
         )
-        return
+        return False
 
     hydrate_full_conversation_dom(page)
     expanded_elements = expand_all_chat_elements(page)
@@ -506,9 +562,9 @@ def archive_single_session(page, raw_target: str) -> None:
     if not conversation_markdown.strip():
         console.log(
             f"[red]Extraction produced no Markdown for {session_id}. "
-            "Aborting to avoid a 0-turn archive...[/red]"
+            "Skipping to avoid a 0-turn archive...[/red]"
         )
-        return
+        return False
 
     title = derive_page_title(page, session_id)
     safe_title = sanitize_filename(title)
@@ -518,17 +574,47 @@ def archive_single_session(page, raw_target: str) -> None:
         f"# {title}\n\n"
         f"- **Session ID:** `{session_id}`\n"
         f"- **Archive Date:** {time.strftime('%Y-%m-%d %H:%M:%S')}\n"
-        f"- **Mode:** Single-Session Targeted Extraction\n\n"
+        f"- **Mode:** Targeted Extraction\n\n"
         f"---\n\n"
         f"{conversation_markdown}\n"
     )
 
-    # Deliberate overwrite: re-running single mode regenerates this one archive in place.
+    # Deliberate overwrite: re-running targeted mode regenerates this archive in place.
     output_path.write_text(document, encoding="utf-8")
     console.log(f"[green]Successfully saved:[/green] {output_path.name}")
+    return True
 
 
-def run_pipeline(target_session: str | None = None) -> None:
+def archive_targeted_sessions(page, targets: list[tuple[str, str]]) -> None:
+    """Archives an explicit target list, bypassing sidebar discovery entirely."""
+    total = len(targets)
+
+    if total == 1:
+        session_id, target_url = targets[0]
+        console.log(f"[bold cyan]Single-session mode:[/bold cyan] {session_id}")
+        _archive_target(page, session_id, target_url)
+        return
+
+    console.log(
+        f"[bold green]Starting targeted batch extraction for {total} "
+        "session(s)...[/bold green]\n"
+    )
+
+    succeeded = 0
+    for index, (session_id, target_url) in enumerate(targets, start=1):
+        console.log(f"[cyan][{index}/{total}] Processing target:[/cyan] {session_id}")
+        if _archive_target(page, session_id, target_url):
+            succeeded += 1
+        if index < total:
+            page.wait_for_timeout(1200)
+
+    console.log(
+        f"\n[bold green]Targeted archival complete: {succeeded}/{total} "
+        "session(s) saved.[/bold green]"
+    )
+
+
+def run_pipeline(targeted_sessions: list[tuple[str, str]] | None = None) -> None:
     """Main batch (or single-session) orchestration pipeline."""
     with sync_playwright() as p:
         console.log(
@@ -547,8 +633,8 @@ def run_pipeline(target_session: str | None = None) -> None:
             )
             page.wait_for_timeout(2000)
 
-        if target_session is not None:
-            archive_single_session(page, target_session)
+        if targeted_sessions is not None:
+            archive_targeted_sessions(page, targeted_sessions)
             return
 
         manifest = discover_sidebar_conversations(page)
@@ -642,17 +728,33 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--session",
         dest="session",
         metavar="TARGET",
+        nargs="+",
         default=None,
         help=(
-            "Archive a single conversation instead of the whole sidebar. Accepts a bare "
-            "session ID (10f31cd8544b4191), an ID with query string "
-            "(10f31cd8544b4191?pli=1), or a full URL "
+            "Archive one or more specific conversations instead of the whole "
+            "sidebar. Each TARGET may be a bare session ID (10f31cd8544b4191), "
+            "an ID with query string (10f31cd8544b4191?pli=1), or a full URL "
             "(https://gemini.google.com/app/10f31cd8544b4191?pli=1)."
+        ),
+    )
+    parser.add_argument(
+        "-f",
+        "--session-file",
+        dest="session_file",
+        metavar="PATH",
+        default=None,
+        help=(
+            "Path to a .txt file containing one session ID or URL per line. "
+            "Blank lines and lines beginning with '#' are ignored."
         ),
     )
     return parser.parse_args(argv)
 
 
 if __name__ == "__main__":
-    run_pipeline(target_session=parse_args().session)
+    args = parse_args()
+    # Resolve and validate all targets before any CDP attachment is attempted.
+    run_pipeline(
+        targeted_sessions=collect_targeted_sessions(args.session, args.session_file)
+    )
     
